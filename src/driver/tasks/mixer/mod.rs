@@ -463,6 +463,19 @@ impl Mixer {
             }
         }
 
+        // Report every finished track before removing any of them.
+        // The event thread removes its own copies only on `Tick` (in the same manner
+        // as below), so until then it knows each track by its index from *before*
+        // this pass: an index taken after a removal here may name another track.
+        for (i, track) in self.tracks.iter().enumerate() {
+            if track.playing.is_done() {
+                self.fire_event(EventMessage::ChangeState(
+                    i,
+                    TrackStateChange::Mode(track.playing.clone()),
+                ))?;
+            }
+        }
+
         let mut i = 0;
         while i < self.tracks.len() {
             let track = self
@@ -471,18 +484,12 @@ impl Mixer {
                 .expect("Tried to remove an illegal track index.");
 
             if track.playing.is_done() {
-                let p_state = track.playing.clone();
                 let to_drop = self.tracks.swap_remove(i);
                 self.disposer
                     .dispose(DisposalMessage::Track(Box::new(to_drop)));
 
                 let to_drop = self.track_handles.swap_remove(i);
                 self.disposer.dispose(DisposalMessage::Handle(to_drop));
-
-                self.fire_event(EventMessage::ChangeState(
-                    i,
-                    TrackStateChange::Mode(p_state),
-                ))?;
             } else {
                 i += 1;
             }
