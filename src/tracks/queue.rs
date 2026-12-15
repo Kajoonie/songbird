@@ -369,13 +369,21 @@ impl TrackQueueCore {
 #[cfg(all(test, feature = "builtin-queue"))]
 mod tests {
     use crate::{
-        driver::Driver,
-        input::{File, HttpRequest},
-        tracks::PlayMode,
+        constants::STEREO_FRAME_SIZE,
+        driver::{Bitrate, Driver},
+        input::{cached::Compressed, File, HttpRequest, Input, RawAdapter},
+        test_utils,
+        tracks::{PlayMode, Track},
         Config,
+        Event,
+        EventContext,
+        EventHandler,
+        TrackEvent,
     };
+    use flume::Sender;
     use reqwest::Client;
-    use std::time::Duration;
+    use std::{io::Cursor, time::Duration};
+    use uuid::Uuid;
 
     #[tokio::test]
     #[ntest::timeout(20_000)]
@@ -495,5 +503,86 @@ mod tests {
         // 2) track 2 is playing.
         assert!(h1a.await.is_err());
         assert_eq!(h2a.await.unwrap().playing, PlayMode::Play);
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(20_000)]
+    async fn tracks_finishing_on_same_tick_receive_own_events() {
+        struct EndReporter {
+            tx: Sender<(Uuid, PlayMode)>,
+        }
+
+        #[async_trait::async_trait]
+        impl EventHandler for EndReporter {
+            async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+                if let EventContext::Track(&[(state, handle)]) = ctx {
+                    drop(self.tx.send((handle.uuid(), state.playing.clone())));
+                }
+
+                None
+            }
+        }
+
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config.clone());
+
+        // Track 1 is a short Opus source, and so is passed through. The mixer does not
+        // poll any later track while it does so: the failure to preload track 2 is
+        // only noticed on the tick where track 1 ends, and both are removed at once.
+        let floats = test_utils::make_sine(50 * STEREO_FRAME_SIZE, true);
+        let input: Input = RawAdapter::new(Cursor::new(floats), 48_000, 2).into();
+        let mut file1 = Compressed::new(input, Bitrate::Bits(128_000))
+            .await
+            .expect("These parameters are well-defined.");
+        file1.raw.load_all();
+
+        // Track 2 cannot be created.
+        let file2 = File::new("resources/this-file-does-not-exist.wav");
+
+        // Preload track 2 as soon as track 1 begins to play.
+        let h1 = driver.enqueue_with_preload(Track::from(file1), Some(Duration::ZERO));
+        let h2 = driver.enqueue_with_preload(Track::from(file2), None);
+
+        let (tx, rx) = flume::unbounded();
+        for handle in [&h1, &h2] {
+            handle
+                .add_event(
+                    Event::Track(TrackEvent::End),
+                    EndReporter { tx: tx.clone() },
+                )
+                .expect("Adding track evt should not fail before any ticks.");
+        }
+
+        t_handle.spawn_ticker();
+
+        // post-conditions:
+        // 1) track 1 is told that it ended.
+        // 2) track 2 is told that it failed.
+        let (uuid, mode) = rx.recv_async().await.unwrap();
+        assert_eq!(uuid, h1.uuid());
+        assert!(matches!(mode, PlayMode::End), "track 1 saw {mode:?}");
+
+        let (uuid, mode) = rx.recv_async().await.unwrap();
+        assert_eq!(uuid, h2.uuid());
+        assert!(matches!(mode, PlayMode::Errored(_)), "track 2 saw {mode:?}");
+
+        // The event thread and mixer must still agree on which track is which:
+        // skipping the head of a new queue should end that track, and play the next.
+        let file3 = File::new("resources/ting.wav");
+        let file4 = file3.clone();
+
+        let h3 = driver.enqueue_input(file3.into()).await;
+        let h4 = driver.enqueue_input(file4.into()).await;
+
+        h3.add_event(Event::Track(TrackEvent::End), EndReporter { tx })
+            .expect("Adding track evt should not fail while the track is queued.");
+        assert!(driver.queue().skip().is_ok());
+
+        // post-conditions:
+        // 3) track 3 is told that it was stopped.
+        // 4) track 4 is playing.
+        let (uuid, _) = rx.recv_async().await.unwrap();
+        assert_eq!(uuid, h3.uuid());
+        assert_eq!(h4.get_info().await.unwrap().playing, PlayMode::Play);
     }
 }
